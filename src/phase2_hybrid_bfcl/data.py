@@ -58,7 +58,7 @@ class BFCLBenchmarkData:
         return [t.name for t in self.tools]
 
     @property
-    def option_Signature_labels(self) -> list[str]:
+    def option_signature_labels(self) -> list[str]:
         return [t.prompt_label for t in self.tools]
 
     @property

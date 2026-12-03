@@ -2,10 +2,8 @@
 
 import unittest
 
-from src.phase1_banking77.data import (
-    Banking77DecisionDataset,
-    load_banking77_splits,
-)
+from src.phase1_banking77.data import load_banking77_splits
+from src.phase1_banking77.train import Banking77DecisionDataset
 
 
 class TestBanking77Integration(unittest.TestCase):

@@ -48,7 +48,7 @@ def setup_decision_tokenizer(
     tokenizer.padding_side = "left"
 
     reserved_tokens = get_reserved_option_tokens(num_options)
-    special_tokens_to_add = [READOUT_TOKEN] + reserved_tokens
+    special_tokens_to_add = [READOUT_TOKEN] + reserved_tokens  # ["<readout>", "<opt_0>", "<opt_1>", ...]
 
     tokenizer.add_special_tokens({"additional_special_tokens": special_tokens_to_add})
 
@@ -63,7 +63,8 @@ def _select_distinct_reference_ids(
     vocab_size: int,
     count: int,
 ) -> list[int]:
-    """Pick `count` distinct pretrained token IDs (letters, digits, words) as semantic anchors."""
+    """Select distinct single-token IDs from the pretrained vocabulary as semantic anchors."""
+
     ref_ids: list[int] = []
     seen: set[int] = set()
 
@@ -103,12 +104,8 @@ def init_reserved_token_embeddings(
     reference_token_ids: Sequence[int] | None = None,
     noise_std: float = 1e-3,
 ) -> None:
-    """Initialize each newly added token from a DISTINCT reference token row + small noise.
+    """Initialize each newly added token from a distinct pretrained reference row + small Gaussian noise."""
 
-    Following the Jev recipe: each reserved option token <opt_k> starts from its own
-    distinct pretrained label/letter row (with aligned input embedding and output head row)
-    so option tokens are immediately distinguishable by causal attention from step 0.
-    """
     input_embeddings = base_model.get_input_embeddings()
     output_embeddings = base_model.get_output_embeddings()
 

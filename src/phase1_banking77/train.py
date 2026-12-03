@@ -5,21 +5,71 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
+import random
 import time
 from typing import Sequence
 
+from datasets import Dataset
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset as TorchDataset
 from transformers import PreTrainedTokenizerBase
 from tqdm import tqdm
 
 from src.core.model import DecisionModel, build_decision_model
-from src.core.prompts import DecisionExample
+from src.core.prompts import DecisionExample, format_decision_prompt
 from src.phase1_banking77.data import (
-    Banking77DecisionDataset,
     Banking77Splits,
     load_banking77_splits,
 )
+
+
+class Banking77DecisionDataset(TorchDataset[DecisionExample]):
+    """PyTorch dataset wrapper emitting single-pass decision prompts.
+
+    Uses a deterministic per-(seed, epoch, index) RNG when shuffling options so
+    DataLoader workers remain reproducible while preventing positional overfitting
+    across epochs.
+    """
+
+    def __init__(
+        self,
+        hf_split: Dataset,  # Hugging Face
+        option_names: Sequence[str],
+        shuffle_options: bool = True,
+        seed: int = 42,
+        humanize_labels: bool = True,
+    ) -> None:
+        self.hf_split = hf_split
+        self.option_names = list(option_names)
+        self.shuffle_options = shuffle_options
+        self.seed = seed
+        self.humanize_labels = humanize_labels
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        """Advance the epoch counter to refresh option shuffles cleanly."""
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return len(self.hf_split)
+
+    def __getitem__(self, idx: int) -> DecisionExample:
+        row = self.hf_split[idx]
+        # Mixing epoch and idx with a large prime keeps shuffles disjoint per epoch
+        # even under multi-worker DataLoaders.
+        rng = (
+            random.Random(self.seed + self.epoch * 1_000_003 + idx)
+            if self.shuffle_options
+            else None
+        )
+        return format_decision_prompt(
+            query=row["text"],
+            option_names=self.option_names,
+            class_idx=int(row["label"]),
+            shuffle_options=self.shuffle_options,
+            rng=rng,
+            humanize_labels=self.humanize_labels,
+        )
 
 
 @dataclass
@@ -30,6 +80,7 @@ class DecisionBatch:
     attention_mask: torch.Tensor
     correct_option_idx: torch.Tensor
     option_to_class: list[list[int]]
+
 
 
 class DecisionDataCollator:
@@ -87,7 +138,6 @@ def evaluate_split(
     collected_class_idx_list = []
 
     use_amp = device_obj.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     with torch.no_grad():
         for batch in dataloader:
@@ -167,6 +217,7 @@ def train_banking77(
     if limit_train_samples is not None:
         train_hf = train_hf.select(range(min(limit_train_samples, len(train_hf))))
 
+    # Barajar el orden de las opciones solo durante el entrenamiento para evitar sesgo posicional
     train_ds = Banking77DecisionDataset(train_hf, splits.option_names, shuffle_options=True, seed=seed)
     # Val and test evaluated canonically (no shuffle needed)
     val_ds = Banking77DecisionDataset(splits.val, splits.option_names, shuffle_options=False, seed=seed)
