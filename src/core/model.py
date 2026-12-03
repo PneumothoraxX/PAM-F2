@@ -100,32 +100,31 @@ def _select_distinct_reference_ids(
 
 def init_reserved_token_embeddings(
     base_model: PreTrainedModel,
-    new_token_ids: Sequence[int],
+    reserved_token_ids: Sequence[int],
     reference_token_ids: Sequence[int] | None = None,
     noise_std: float = 1e-3,
 ) -> None:
     """Initialize each newly added token from a distinct pretrained reference row + small Gaussian noise."""
-
     input_embeddings = base_model.get_input_embeddings()
     output_embeddings = base_model.get_output_embeddings()
 
     with torch.no_grad():
         in_weights = input_embeddings.weight
-        existing_limit = min(new_token_ids) if len(new_token_ids) > 0 else in_weights.size(0)
+        existing_limit = min(reserved_token_ids) if len(reserved_token_ids) > 0 else in_weights.size(0)
         existing_limit = max(1, existing_limit)
 
-        if reference_token_ids is None or len(reference_token_ids) < len(new_token_ids):
+        if reference_token_ids is None or len(reference_token_ids) < len(reserved_token_ids):
             ref_list = _select_distinct_reference_ids(
                 tokenizer=None,
                 vocab_size=existing_limit,
-                count=max(len(new_token_ids), 1),
+                count=max(len(reserved_token_ids), 1),
             )
         else:
             ref_list = list(reference_token_ids)
 
         gen = torch.Generator(device=in_weights.device).manual_seed(42)
 
-        for idx, tid in enumerate(new_token_ids):
+        for idx, tid in enumerate(reserved_token_ids):
             ref_id = ref_list[idx % len(ref_list)]
             base_in_row = in_weights[ref_id].detach().clone()
             noise_in = torch.randn(
@@ -138,7 +137,7 @@ def init_reserved_token_embeddings(
 
         if output_embeddings is not None and output_embeddings.weight is not in_weights:
             out_weights = output_embeddings.weight
-            for idx, tid in enumerate(new_token_ids):
+            for idx, tid in enumerate(reserved_token_ids):
                 ref_id = ref_list[idx % len(ref_list)]
                 base_out_row = out_weights[ref_id].detach().clone()
                 noise_out = torch.randn(
@@ -169,18 +168,18 @@ class DecisionModel(nn.Module):
         self.base_model = base_model
         self.readout_token_id = int(readout_token_id)
 
-        opt_ids_list = [int(x) for x in option_token_ids]
-        all_reserved_ids = opt_ids_list + [self.readout_token_id]
+        option_token_id_list = [int(x) for x in option_token_ids]
+        reserved_token_id_list = option_token_id_list + [self.readout_token_id]
 
-        self.register_buffer("option_token_ids", torch.tensor(opt_ids_list, dtype=torch.long))
-        self.register_buffer("all_reserved_ids", torch.tensor(all_reserved_ids, dtype=torch.long))
+        self.register_buffer("option_token_ids", torch.tensor(option_token_id_list, dtype=torch.long))
+        self.register_buffer("reserved_token_ids", torch.tensor(reserved_token_id_list, dtype=torch.long))
 
         # Extract initial representations for reserved tokens from the resized embedding/head tables
         in_emb = self.base_model.get_input_embeddings()
         out_emb = self.base_model.get_output_embeddings()
 
         with torch.no_grad():
-            init_in = in_emb.weight[self.all_reserved_ids].detach().clone().float()
+            init_in = in_emb.weight[self.reserved_token_ids].detach().clone().float()
             if out_emb is not None:
                 init_out = out_emb.weight[self.option_token_ids].detach().clone().float()
             else:
@@ -197,12 +196,12 @@ class DecisionModel(nn.Module):
             out_emb.weight.requires_grad_(False)
 
         # Map each reserved token ID to its index in `reserved_input_embeds` (0..K)
-        min_res_id = min(all_reserved_ids)
-        max_res_id = max(all_reserved_ids)
+        min_res_id = min(reserved_token_id_list)
+        max_res_id = max(reserved_token_id_list)
         self._min_reserved_id = min_res_id
         self._max_reserved_id = max_res_id
         lookup = torch.full((max_res_id - min_res_id + 1,), -1, dtype=torch.long)
-        for local_idx, tok_id in enumerate(all_reserved_ids):
+        for local_idx, tok_id in enumerate(reserved_token_id_list):
             lookup[tok_id - min_res_id] = local_idx
         self.register_buffer("_reserved_id_lookup", lookup)
 
@@ -217,7 +216,7 @@ class DecisionModel(nn.Module):
         in_emb = self.base_model.get_input_embeddings()
         out_emb = self.base_model.get_output_embeddings()
         with torch.no_grad():
-            in_emb.weight[self.all_reserved_ids] = self.reserved_input_embeds.to(in_emb.weight.dtype)
+            in_emb.weight[self.reserved_token_ids] = self.reserved_input_embeds.to(in_emb.weight.dtype)
             if out_emb is not None and out_emb.weight is not in_emb.weight:
                 out_emb.weight[self.option_token_ids] = self.reserved_output_weight.to(out_emb.weight.dtype)
 
@@ -362,17 +361,17 @@ def build_decision_model(
     orig_vocab_size = base_model.get_input_embeddings().weight.size(0)
     base_model.resize_token_embeddings(len(tokenizer))
 
-    new_token_ids = option_token_ids + [readout_token_id]
+    reserved_token_ids = option_token_ids + [readout_token_id]
     reference_token_ids = _select_distinct_reference_ids(
         tokenizer=tokenizer,
         vocab_size=orig_vocab_size,
-        count=len(new_token_ids),
+        count=len(reserved_token_ids),
     )
 
     # Initialize each reserved token from a DISTINCT existing label/token representation
     init_reserved_token_embeddings(
         base_model,
-        new_token_ids,
+        reserved_token_ids,
         reference_token_ids=reference_token_ids,
     )
 

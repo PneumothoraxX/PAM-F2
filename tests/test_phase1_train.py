@@ -20,8 +20,8 @@ class TestTrainPipeline(unittest.TestCase):
         collator = DecisionDataCollator(self.tokenizer, max_length=128)
 
         option_names = ["opt_a", "opt_b", "opt_c"]
-        ex1 = format_decision_prompt("query 1", option_names, class_idx=0, shuffle_options=False)
-        ex2 = format_decision_prompt("a much longer query 2 with extra words", option_names, class_idx=2, shuffle_options=False)
+        ex1 = format_decision_prompt("query 1", option_names, class_id=0, shuffle_options=False)
+        ex2 = format_decision_prompt("a much longer query 2 with extra words", option_names, class_id=2, shuffle_options=False)
 
         batch = collator([ex1, ex2])
 

@@ -21,7 +21,7 @@ class ReActParseResult:
     """Result of parsing a free-form ReAct model generation."""
 
     status: str  # "valid" | "syntax_error" | "hallucinated_action"
-    predicted_class_idx: int | None
+    predicted_class_id: int | None
     extracted_action: str | None
     raw_text: str
 
@@ -39,8 +39,8 @@ class ReActParseResult:
 
 
 @dataclass(frozen=True)
-class ReActBenchmarkSummary:
-    """Aggregated performance and reliability metrics for the ReAct baseline (T > 1)."""
+class InferenceBenchmarkSummary:
+    """Aggregated performance, latency, VRAM, and validity metrics for T=1 or ReAct (T>1)."""
 
     num_samples: int
     accuracy: float
@@ -54,20 +54,9 @@ class ReActBenchmarkSummary:
     peak_vram_mb: float
 
 
-@dataclass(frozen=True)
-class DecisionT1BenchmarkSummary:
-    """Aggregated performance and hardware metrics for DecisionModel (T = 1)."""
-
-    num_samples: int
-    accuracy: float
-    syntax_error_rate: float
-    hallucination_rate: float
-    invalid_total_rate: float
-    mean_latency_ms: float
-    p50_latency_ms: float
-    p95_latency_ms: float
-    mean_generated_tokens: float
-    peak_vram_mb: float
+# Backward-compatible aliases
+ReActBenchmarkSummary = InferenceBenchmarkSummary
+DecisionT1BenchmarkSummary = InferenceBenchmarkSummary
 
 
 def _normalize_intent_name(name: str) -> str:
@@ -91,13 +80,13 @@ def format_react_prompt(query: str, option_names: Sequence[str], humanize_labels
 
 def parse_react_output(raw_text: str, option_names: Sequence[str]) -> ReActParseResult:
     """Parse free-form ReAct text and detect JSON syntax failures or hallucinated tools."""
-    norm_to_idx = {_normalize_intent_name(opt): class_idx for class_idx, opt in enumerate(option_names)}
+    norm_to_class_id = {_normalize_intent_name(opt): cid for cid, opt in enumerate(option_names)}
 
     match = re.search(r"\{.*?\}", raw_text, flags=re.DOTALL)
     if match is None:
         return ReActParseResult(
             status="syntax_error",
-            predicted_class_idx=None,
+            predicted_class_id=None,
             extracted_action=None,
             raw_text=raw_text,
         )
@@ -108,7 +97,7 @@ def parse_react_output(raw_text: str, option_names: Sequence[str]) -> ReActParse
     except json.JSONDecodeError:
         return ReActParseResult(
             status="syntax_error",
-            predicted_class_idx=None,
+            predicted_class_id=None,
             extracted_action=None,
             raw_text=raw_text,
         )
@@ -116,7 +105,7 @@ def parse_react_output(raw_text: str, option_names: Sequence[str]) -> ReActParse
     if not isinstance(payload, dict) or "action" not in payload:
         return ReActParseResult(
             status="syntax_error",
-            predicted_class_idx=None,
+            predicted_class_id=None,
             extracted_action=None,
             raw_text=raw_text,
         )
@@ -125,23 +114,23 @@ def parse_react_output(raw_text: str, option_names: Sequence[str]) -> ReActParse
     if not isinstance(action_val, str) or not action_val.strip():
         return ReActParseResult(
             status="syntax_error",
-            predicted_class_idx=None,
+            predicted_class_id=None,
             extracted_action=None,
             raw_text=raw_text,
         )
 
     norm_action = _normalize_intent_name(action_val)
-    if norm_action not in norm_to_idx:
+    if norm_action not in norm_to_class_id:
         return ReActParseResult(
             status="hallucinated_action",
-            predicted_class_idx=None,
+            predicted_class_id=None,
             extracted_action=action_val,
             raw_text=raw_text,
         )
 
     return ReActParseResult(
         status="valid",
-        predicted_class_idx=norm_to_idx[norm_action],
+        predicted_class_id=norm_to_class_id[norm_action],
         extracted_action=action_val,
         raw_text=raw_text,
     )
@@ -149,41 +138,41 @@ def parse_react_output(raw_text: str, option_names: Sequence[str]) -> ReActParse
 
 def summarize_react_generations(
     raw_outputs: Sequence[str],
-    class_idx_list: Sequence[int],
+    class_ids: Sequence[int],
     option_names: Sequence[str],
     latencies_ms: Sequence[float],
     generated_token_counts: Sequence[int],
     peak_vram_mb: float = 0.0,
-) -> ReActBenchmarkSummary:
+) -> InferenceBenchmarkSummary:
     """Compute accuracy, syntax error rate, hallucination rate, and latency percentiles."""
-    n = len(raw_outputs)
-    if n == 0:
+    num_samples = len(raw_outputs)
+    if num_samples == 0:
         raise ValueError("raw_outputs cannot be empty")
-    if len(class_idx_list) != n or len(latencies_ms) != n or len(generated_token_counts) != n:
+    if len(class_ids) != num_samples or len(latencies_ms) != num_samples or len(generated_token_counts) != num_samples:
         raise ValueError("All input sequences to summarize_react_generations must have equal length")
 
     correct = 0
     syntax_errors = 0
     hallucinations = 0
 
-    for text, class_idx in zip(raw_outputs, class_idx_list):
+    for text, class_id in zip(raw_outputs, class_ids):
         parsed = parse_react_output(text, option_names)
         if parsed.is_syntax_error:
             syntax_errors += 1
         elif parsed.is_hallucination:
             hallucinations += 1
-        elif parsed.predicted_class_idx == int(class_idx):
+        elif parsed.predicted_class_id == int(class_id):
             correct += 1
 
     lat_tensor = torch.tensor(list(latencies_ms), dtype=torch.float32)
     tok_tensor = torch.tensor(list(generated_token_counts), dtype=torch.float32)
 
-    return ReActBenchmarkSummary(
-        num_samples=n,
-        accuracy=correct / n,
-        syntax_error_rate=syntax_errors / n,
-        hallucination_rate=hallucinations / n,
-        invalid_total_rate=(syntax_errors + hallucinations) / n,
+    return InferenceBenchmarkSummary(
+        num_samples=num_samples,
+        accuracy=correct / num_samples,
+        syntax_error_rate=syntax_errors / num_samples,
+        hallucination_rate=hallucinations / num_samples,
+        invalid_total_rate=(syntax_errors + hallucinations) / num_samples,
         mean_latency_ms=float(lat_tensor.mean().item()),
         p50_latency_ms=float(torch.quantile(lat_tensor, 0.50).item()),
         p95_latency_ms=float(torch.quantile(lat_tensor, 0.95).item()),
@@ -196,35 +185,35 @@ def benchmark_decision_model_t1(
     decision_model: DecisionModel,
     tokenizer: PreTrainedTokenizerBase,
     queries: Sequence[str],
-    class_idx_list: Sequence[int],
-    option_names: Sequence[str],
-    device_obj: torch.device,
+    class_ids: Sequence[int],
+    option_texts: Sequence[str],
+    device: torch.device,
     warmup_steps: int = 2,
-) -> DecisionT1BenchmarkSummary:
+) -> InferenceBenchmarkSummary:
     """Measure live single-pass (T = 1) Time-to-Action latency, VRAM, and accuracy."""
-    if len(queries) == 0 or len(queries) != len(class_idx_list):
-        raise ValueError("queries and class_idx_list must be non-empty and of equal length")
+    if len(queries) == 0 or len(queries) != len(class_ids):
+        raise ValueError("queries and class_ids must be non-empty and of equal length")
 
     decision_model.eval()
-    if device_obj.type == "cuda":
+    if device.type == "cuda":
         torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(device_obj)
+        torch.cuda.reset_peak_memory_stats(device)
 
     latencies_ms: list[float] = []
     correct = 0
 
     with torch.no_grad():
         for w_idx in range(min(warmup_steps, len(queries))):
-            ex = format_decision_prompt(queries[w_idx], option_names, shuffle_options=False)
-            enc = tokenizer(ex.prompt, return_tensors="pt").to(device_obj)
+            ex = format_decision_prompt(queries[w_idx], option_texts, shuffle_options=False)
+            enc = tokenizer(ex.prompt, return_tensors="pt").to(device)
             _ = decision_model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"])
 
-        for query, class_idx in zip(queries, class_idx_list):
-            ex = format_decision_prompt(query, option_names, shuffle_options=False)
-            enc = tokenizer(ex.prompt, return_tensors="pt").to(device_obj)
+        for query, class_id in zip(queries, class_ids):
+            ex = format_decision_prompt(query, option_texts, shuffle_options=False)
+            enc = tokenizer(ex.prompt, return_tensors="pt").to(device)
 
-            if device_obj.type == "cuda":
-                torch.cuda.synchronize(device_obj)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
             t0 = time.perf_counter()
 
             out = decision_model(
@@ -232,26 +221,26 @@ def benchmark_decision_model_t1(
                 attention_mask=enc["attention_mask"],
             )
 
-            if device_obj.type == "cuda":
-                torch.cuda.synchronize(device_obj)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-            predicted_class_idx = int(out.logits[0].argmax(dim=-1).item())
-            if predicted_class_idx == int(class_idx):
+            predicted_class_id = int(out.logits[0].argmax(dim=-1).item())
+            if predicted_class_id == int(class_id):
                 correct += 1
             latencies_ms.append(elapsed_ms)
 
     peak_vram_mb = (
-        torch.cuda.max_memory_allocated(device_obj) / (1024.0 * 1024.0)
-        if device_obj.type == "cuda"
+        torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+        if device.type == "cuda"
         else 0.0
     )
     lat_tensor = torch.tensor(latencies_ms, dtype=torch.float32)
-    n = len(queries)
+    num_samples = len(queries)
 
-    return DecisionT1BenchmarkSummary(
-        num_samples=n,
-        accuracy=correct / n,
+    return InferenceBenchmarkSummary(
+        num_samples=num_samples,
+        accuracy=correct / num_samples,
         syntax_error_rate=0.0,
         hallucination_rate=0.0,
         invalid_total_rate=0.0,
@@ -267,17 +256,17 @@ def run_react_baseline(
     base_model: PreTrainedModel,
     tokenizer: PreTrainedTokenizerBase,
     queries: Sequence[str],
-    class_idx_list: Sequence[int],
+    class_ids: Sequence[int],
     option_names: Sequence[str],
-    device_obj: torch.device,
+    device: torch.device,
     max_new_tokens: int = 48,
     warmup_steps: int = 2,
-) -> ReActBenchmarkSummary:
+) -> InferenceBenchmarkSummary:
     """Run autoregressive ReAct decoding (T > 1) and record latency, VRAM, and errors."""
     base_model.eval()
-    if device_obj.type == "cuda":
+    if device.type == "cuda":
         torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(device_obj)
+        torch.cuda.reset_peak_memory_stats(device)
 
     raw_outputs: list[str] = []
     latencies_ms: list[float] = []
@@ -294,7 +283,7 @@ def run_react_baseline(
     with torch.no_grad(), adapter_ctx:
         for w_idx in range(min(warmup_steps, len(queries))):
             prompt = format_react_prompt(queries[w_idx], option_names)
-            enc = tokenizer(prompt, return_tensors="pt").to(device_obj)
+            enc = tokenizer(prompt, return_tensors="pt").to(device)
             _ = base_model.generate(
                 **enc,
                 max_new_tokens=16,
@@ -304,11 +293,11 @@ def run_react_baseline(
 
         for query in queries:
             prompt = format_react_prompt(query, option_names)
-            enc = tokenizer(prompt, return_tensors="pt").to(device_obj)
+            enc = tokenizer(prompt, return_tensors="pt").to(device)
             prompt_len = enc["input_ids"].size(1)
 
-            if device_obj.type == "cuda":
-                torch.cuda.synchronize(device_obj)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
             t0 = time.perf_counter()
 
             gen_ids = base_model.generate(
@@ -319,8 +308,8 @@ def run_react_baseline(
                 pad_token_id=tokenizer.pad_token_id,
             )
 
-            if device_obj.type == "cuda":
-                torch.cuda.synchronize(device_obj)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
             new_tokens = gen_ids[0, prompt_len:]
@@ -331,14 +320,14 @@ def run_react_baseline(
             token_counts.append(int(new_tokens.numel()))
 
     peak_vram_mb = (
-        torch.cuda.max_memory_allocated(device_obj) / (1024.0 * 1024.0)
-        if device_obj.type == "cuda"
+        torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+        if device.type == "cuda"
         else 0.0
     )
 
     return summarize_react_generations(
         raw_outputs=raw_outputs,
-        class_idx_list=class_idx_list,
+        class_ids=class_ids,
         option_names=option_names,
         latencies_ms=latencies_ms,
         generated_token_counts=token_counts,

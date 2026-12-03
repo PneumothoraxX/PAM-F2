@@ -36,7 +36,7 @@ class TestPromptFormatting(unittest.TestCase):
         example = format_decision_prompt(
             query="  My card has not arrived yet  ",
             option_names=option_names,
-            class_idx=2,
+            class_id=2,
             shuffle_options=False,
         )
 
@@ -52,14 +52,14 @@ class TestPromptFormatting(unittest.TestCase):
 
     def test_shuffled_prompt_preserves_bijection(self) -> None:
         option_names = [f"intent_{i}" for i in range(20)]
-        class_idx = 7
+        class_id = 7
 
         slots_seen = set()
         for seed in range(5):
             example = format_decision_prompt(
                 query="Where is my transfer?",
                 option_names=option_names,
-                class_idx=class_idx,
+                class_id=class_id,
                 shuffle_options=True,
                 rng=random.Random(seed),
                 humanize_labels=False,
@@ -68,7 +68,7 @@ class TestPromptFormatting(unittest.TestCase):
             self.assertEqual(set(example.option_to_class), set(range(20)))
             assert example.correct_option_idx is not None
             self.assertEqual(
-                example.option_to_class[example.correct_option_idx], class_idx
+                example.option_to_class[example.correct_option_idx], class_id
             )
             self.assertEqual(example.correct_option_token, f"<opt_{example.correct_option_idx}>")
             self.assertTrue(example.prompt.endswith(READOUT_TOKEN))
@@ -78,9 +78,9 @@ class TestPromptFormatting(unittest.TestCase):
 
     def test_invalid_inputs_raise(self) -> None:
         with self.assertRaises(ValueError):
-            format_decision_prompt("q", option_names=[], class_idx=None)
+            format_decision_prompt("q", option_names=[], class_id=None)
         with self.assertRaises(ValueError):
-            format_decision_prompt("q", option_names=["a", "b"], class_idx=2)
+            format_decision_prompt("q", option_names=["a", "b"], class_id=2)
         with self.assertRaises(ValueError):
             format_decision_prompt(
                 "q",

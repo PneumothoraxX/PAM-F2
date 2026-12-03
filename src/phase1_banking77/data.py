@@ -32,7 +32,7 @@ def load_banking77_splits(
     if not 0.0 < val_ratio < 1.0:
         raise ValueError(f"val_ratio must be strictly between 0 and 1, got {val_ratio}")
     
-    # Descarga o lee desde la caché local el dataset desde Hugging Face Hub
+    # Download or load the dataset from local Hugging Face Hub cache
     raw = load_dataset(dataset_name)
     label_feature = raw["train"].features["label"]
     option_names = list(label_feature.names)

@@ -28,9 +28,9 @@ class TestCalibration(unittest.TestCase):
         scaler = TemperatureScaler(init_temperature=1.0)
         result = scaler.fit(
             val_logits=val_data["logits"],
-            val_class_idx_list=val_data["class_idx_list"],
+            val_class_ids=val_data["class_ids"],
             test_logits=test_data["logits"],
-            test_class_idx_list=test_data["class_idx_list"],
+            test_class_ids=test_data["class_ids"],
             num_bins=15,
         )
 
@@ -59,8 +59,8 @@ class TestCalibration(unittest.TestCase):
 
     def test_plot_reliability_diagram_creates_file(self) -> None:
         val_data, _ = generate_synthetic_banking77_logits(num_val=200, num_test=50, seed=7)
-        before = compute_ece(val_data["logits"], val_data["class_idx_list"], temperature=1.0)
-        after = compute_ece(val_data["logits"], val_data["class_idx_list"], temperature=2.2)
+        before = compute_ece(val_data["logits"], val_data["class_ids"], temperature=1.0)
+        after = compute_ece(val_data["logits"], val_data["class_ids"], temperature=2.2)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             fig_path = Path(tmpdir) / "reliability.png"

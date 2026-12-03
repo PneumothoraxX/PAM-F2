@@ -40,7 +40,7 @@ class CalibrationResult:
 
 def compute_ece(
     logits: torch.Tensor,
-    class_idx_list: torch.Tensor,
+    class_ids: torch.Tensor,
     temperature: float = 1.0,
     num_bins: int = 15,
 ) -> ECEResult:
@@ -55,17 +55,17 @@ def compute_ece(
         raise ValueError(f"num_bins must be >= 1, got {num_bins}")
     if logits.ndim != 2:
         raise ValueError(f"logits must be 2D (N, K), got shape {tuple(logits.shape)}")
-    if class_idx_list.ndim != 1 or class_idx_list.size(0) != logits.size(0):
-        raise ValueError("class_idx_list must be 1D with the same length as logits")
+    if class_ids.ndim != 1 or class_ids.size(0) != logits.size(0):
+        raise ValueError("class_ids must be 1D with the same length as logits")
 
     with torch.no_grad():
         scaled_logits = logits.detach().float() / float(temperature)
-        class_idx_tensor = class_idx_list.detach().long()
+        class_ids_tensor = class_ids.detach().long()
 
-        nll = F.cross_entropy(scaled_logits, class_idx_tensor).item()
+        nll = F.cross_entropy(scaled_logits, class_ids_tensor).item()
         probs = F.softmax(scaled_logits, dim=-1)
         confidences, preds = probs.max(dim=-1)
-        accuracies = (preds == class_idx_tensor).float()
+        accuracies = (preds == class_ids_tensor).float()
 
         overall_acc = accuracies.mean().item()
         n_samples = logits.size(0)
@@ -135,18 +135,18 @@ class TemperatureScaler(nn.Module):
     def fit(
         self,
         val_logits: torch.Tensor,
-        val_class_idx_list: torch.Tensor,
+        val_class_ids: torch.Tensor,
         test_logits: torch.Tensor | None = None,
-        test_class_idx_list: torch.Tensor | None = None,
+        test_class_ids: torch.Tensor | None = None,
         num_bins: int = 15,
         lr: float = 0.05,
         max_iter: int = 100,
     ) -> CalibrationResult:
         """Fit optimal temperature T* on validation logits using L-BFGS."""
         logits = val_logits.detach().float()
-        class_idx_list = val_class_idx_list.detach().long()
+        class_ids = val_class_ids.detach().long()
 
-        val_before = compute_ece(logits, class_idx_list, temperature=1.0, num_bins=num_bins)
+        val_before = compute_ece(logits, class_ids, temperature=1.0, num_bins=num_bins)
 
         optimizer = torch.optim.LBFGS(
             [self.log_temperature],
@@ -158,29 +158,29 @@ class TemperatureScaler(nn.Module):
         def closure() -> torch.Tensor:
             optimizer.zero_grad()
             scaled = self.forward(logits)
-            loss = F.cross_entropy(scaled, class_idx_list)
+            loss = F.cross_entropy(scaled, class_ids)
             loss.backward()
             return loss
 
         optimizer.step(closure)
 
         # Fallback safeguard: if NLL somehow worsened, revert to T = 1.0
-        opt_t = self.temperature
-        val_after = compute_ece(logits, class_idx_list, temperature=opt_t, num_bins=num_bins)
+        optimal_temperature = self.temperature
+        val_after = compute_ece(logits, class_ids, temperature=optimal_temperature, num_bins=num_bins)
         if val_after.nll > val_before.nll + 1e-6:
             with torch.no_grad():
                 self.log_temperature.zero_()
-            opt_t = 1.0
+            optimal_temperature = 1.0
             val_after = val_before
 
         test_before = None
         test_after = None
-        if test_logits is not None and test_class_idx_list is not None:
-            test_before = compute_ece(test_logits, test_class_idx_list, temperature=1.0, num_bins=num_bins)
-            test_after = compute_ece(test_logits, test_class_idx_list, temperature=opt_t, num_bins=num_bins)
+        if test_logits is not None and test_class_ids is not None:
+            test_before = compute_ece(test_logits, test_class_ids, temperature=1.0, num_bins=num_bins)
+            test_after = compute_ece(test_logits, test_class_ids, temperature=optimal_temperature, num_bins=num_bins)
 
         return CalibrationResult(
-            temperature=opt_t,
+            temperature=optimal_temperature,
             val_before=val_before,
             val_after=val_after,
             test_before=test_before,

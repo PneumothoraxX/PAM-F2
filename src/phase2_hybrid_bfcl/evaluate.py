@@ -98,15 +98,14 @@ class BFCLDecisionDataset(TorchDataset[DecisionExample]):
 
 def train_and_collect_live_bfcl_logits(
     model_name_or_path: str,
-    output_dir: Path,
-    device_obj: torch.device,
+    results_dir: Path,
+    device: torch.device,
     epochs: int = 3,
     batch_size: int = 8,
     lr: float = 3e-4,
 ) -> tuple[
     DecisionModel,
     object,
-    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
@@ -132,7 +131,7 @@ def train_and_collect_live_bfcl_logits(
         num_options=train_data.num_options,
         use_lora=True,
     )
-    decision_model.to(device_obj)
+    decision_model.to(device)
 
     collator = DecisionDataCollator(tokenizer=tokenizer, max_length=512)
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collator)
@@ -141,7 +140,7 @@ def train_and_collect_live_bfcl_logits(
 
     trainable_params = [p for p in decision_model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=lr)
-    use_amp = device_obj.type == "cuda"
+    use_amp = device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     for epoch in range(epochs):
@@ -151,11 +150,11 @@ def train_and_collect_live_bfcl_logits(
         pbar = tqdm(train_loader, desc=f"BFCL Época {epoch + 1}/{epochs}")
         for batch in pbar:
             optimizer.zero_grad()
-            input_ids = batch.input_ids.to(device_obj)
-            attention_mask = batch.attention_mask.to(device_obj)
-            correct_option_idx = batch.correct_option_idx.to(device_obj)
+            input_ids = batch.input_ids.to(device)
+            attention_mask = batch.attention_mask.to(device)
+            correct_option_idx = batch.correct_option_idx.to(device)
 
-            with torch.amp.autocast(device_type=device_obj.type, dtype=torch.float16, enabled=use_amp):
+            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                 out = decision_model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
@@ -169,41 +168,41 @@ def train_and_collect_live_bfcl_logits(
             total_loss += loss.item()
             pbar.set_postfix({"loss": f"{loss.item():.4f}"})
 
-        val_loss, val_acc, _, _ = evaluate_split(decision_model, val_loader, device_obj)
+        val_loss, val_acc, _, _ = evaluate_split(decision_model, val_loader, device)
         print(f"BFCL Epoch {epoch + 1:02d} | Train Loss: {total_loss / len(train_loader):.4f} | Val Acc: {val_acc:.4f}")
 
-    decision_model.save_checkpoint(output_dir / "best_lora_checkpoint_bfcl")
-    _, _, val_logits, val_labels = evaluate_split(decision_model, val_loader, device_obj)
-    _, _, test_logits, test_labels = evaluate_split(decision_model, test_loader, device_obj)
+    decision_model.save_checkpoint(results_dir / "best_lora_checkpoint_bfcl")
+    _, _, val_logits, val_class_ids = evaluate_split(decision_model, val_loader, device)
+    _, _, test_logits, test_class_ids = evaluate_split(decision_model, test_loader, device)
     test_ambiguous = torch.tensor([s.is_ambiguous for s in test_data.samples], dtype=torch.bool)
 
-    torch.save({"logits": val_logits, "class_idx_list": val_labels}, output_dir / "val_logits_bfcl.pt")
+    torch.save({"logits": val_logits, "class_ids": val_class_ids}, results_dir / "val_logits_bfcl.pt")
     torch.save(
-        {"logits": test_logits, "class_idx_list": test_labels, "is_ambiguous": test_ambiguous},
-        output_dir / "test_logits_bfcl.pt",
+        {"logits": test_logits, "class_ids": test_class_ids, "is_ambiguous": test_ambiguous},
+        results_dir / "test_logits_bfcl.pt",
     )
 
     # Benchmark live T=1 vs ReAct T>1 on 30 BFCL test queries
     bench_queries = [s.query for s in test_data.samples[:30]]
-    bench_labels = [s.class_idx for s in test_data.samples[:30]]
-    option_labels = [t.prompt_label for t in test_data.tools]
-    option_names = [t.name for t in test_data.tools]
+    bench_class_ids = [s.class_id for s in test_data.samples[:30]]
+    option_texts = test_data.option_texts
+    option_names = test_data.option_names
 
-    t1_bench = benchmark_decision_model_t1(
+    level1_summary = benchmark_decision_model_t1(
         decision_model=decision_model,
         tokenizer=tokenizer,
         queries=bench_queries,
-        class_idx_list=bench_labels,
-        option_names=option_labels,
-        device_obj=device_obj,
+        class_ids=bench_class_ids,
+        option_texts=option_texts,
+        device=device,
     )
-    react_bench = run_react_baseline(
+    react_summary = run_react_baseline(
         base_model=decision_model.base_model,
         tokenizer=tokenizer,
         queries=bench_queries,
-        class_idx_list=bench_labels,
+        class_ids=bench_class_ids,
         option_names=option_names,
-        device_obj=device_obj,
+        device=device,
         max_new_tokens=48,
     )
 
@@ -211,15 +210,14 @@ def train_and_collect_live_bfcl_logits(
         decision_model,
         tokenizer,
         val_logits,
-        val_labels,
+        val_class_ids,
         test_logits,
-        test_labels,
-        test_ambiguous,
-        t1_bench.mean_latency_ms,
-        react_bench.mean_latency_ms,
-        react_bench.accuracy,
-        react_bench.syntax_error_rate,
-        react_bench.hallucination_rate,
+        test_class_ids,
+        level1_summary.mean_latency_ms,
+        react_summary.mean_latency_ms,
+        react_summary.accuracy,
+        react_summary.syntax_error_rate,
+        react_summary.hallucination_rate,
     )
 
 
@@ -229,41 +227,40 @@ def generate_synthetic_bfcl_logits(
     ambiguous_accuracy: float = 0.54,
     overconfidence_factor: float = 1.85,
     seed: int = 42,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Generate realistic BFCL Level-1 logits where clear samples have high confidence
     and ambiguous samples have higher entropy (triggering the stochastic gate).
     """
     gen = torch.Generator().manual_seed(seed)
-    n = len(benchmark.samples)
-    k = benchmark.num_options
+    num_samples = len(benchmark.samples)
+    num_options = benchmark.num_options
 
-    logits = torch.randn((n, k), generator=gen) * 0.75
-    class_idx_list = torch.tensor([s.class_idx for s in benchmark.samples], dtype=torch.long)
-    is_ambiguous = torch.tensor([s.is_ambiguous for s in benchmark.samples], dtype=torch.bool)
+    logits = torch.randn((num_samples, num_options), generator=gen) * 0.75
+    class_ids = torch.tensor([s.class_id for s in benchmark.samples], dtype=torch.long)
 
     for i, sample in enumerate(benchmark.samples):
-        true_c = sample.class_idx
-        competitor_c = (true_c + 1 + int(torch.randint(0, k - 1, (1,), generator=gen).item())) % k
+        class_id = sample.class_id
+        competitor_class_id = (class_id + 1 + int(torch.randint(0, num_options - 1, (1,), generator=gen).item())) % num_options
         is_hit = torch.rand(1, generator=gen).item() < (
             ambiguous_accuracy if sample.is_ambiguous else clear_accuracy
         )
-        winner_c = true_c if is_hit else competitor_c
-        runner_up_c = competitor_c if is_hit else true_c
+        winner_class_id = class_id if is_hit else competitor_class_id
+        runner_up_class_id = competitor_class_id if is_hit else class_id
 
         if sample.is_ambiguous:
             base_top = float(logits[i].max().item()) + 1.8
-            logits[i, winner_c] = base_top + 0.35 + torch.rand(1, generator=gen).item() * 0.45
-            logits[i, runner_up_c] = base_top + 0.15 + torch.rand(1, generator=gen).item() * 0.25
+            logits[i, winner_class_id] = base_top + 0.35 + torch.rand(1, generator=gen).item() * 0.45
+            logits[i, runner_up_class_id] = base_top + 0.15 + torch.rand(1, generator=gen).item() * 0.25
         else:
-            logits[i, winner_c] = float(logits[i].max().item()) + 2.7 + torch.rand(1, generator=gen).item() * 1.4
+            logits[i, winner_class_id] = float(logits[i].max().item()) + 2.7 + torch.rand(1, generator=gen).item() * 1.4
 
-    return logits * overconfidence_factor, class_idx_list, is_ambiguous
+    return logits * overconfidence_factor, class_ids
 
 
 def plot_hybrid_gate_tradeoff(
     sweep: Sequence[HybridSweepPoint],
-    l1_isolated_acc: float,
-    react_isolated_acc: float,
+    level1_accuracy: float,
+    react_accuracy: float,
     recommended_tau: float,
     output_path: str | Path,
 ) -> Path:
@@ -273,27 +270,27 @@ def plot_hybrid_gate_tradeoff(
 
     taus = [p.tau for p in sweep]
     hybrid_accs = [p.hybrid_total_accuracy * 100.0 for p in sweep]
-    l1_sel_accs = [p.level1_selective_accuracy * 100.0 for p in sweep]
+    level1_selective_accs = [p.level1_selective_accuracy * 100.0 for p in sweep]
     dispatch_rates = [p.level1_dispatch_rate * 100.0 for p in sweep]
-    eff_latencies = [p.effective_latency_ms for p in sweep]
+    effective_latencies = [p.effective_latency_ms for p in sweep]
 
     fig, axes = plt.subplots(1, 2, figsize=(12.4, 4.9), dpi=160)
 
     axes[0].plot(taus, hybrid_accs, "o-", color="#1b9e77", linewidth=2.4, label="Agente Híbrido (Nivel 1 + Nivel 2)")
-    axes[0].plot(taus, l1_sel_accs, "s--", color="#377eb8", linewidth=1.8, label="Precisión Selectiva Nivel 1")
-    axes[0].axhline(l1_isolated_acc * 100.0, color="#7570b3", linestyle=":", linewidth=1.6, label=f"Nivel 1 Aislado ({l1_isolated_acc * 100:.1f}%)")
-    axes[0].axhline(react_isolated_acc * 100.0, color="#d95f02", linestyle="-.", linewidth=1.6, label=f"ReAct Aislado ({react_isolated_acc * 100:.1f}%)")
+    axes[0].plot(taus, level1_selective_accs, "s--", color="#377eb8", linewidth=1.8, label="Precisión Selectiva Nivel 1")
+    axes[0].axhline(level1_accuracy * 100.0, color="#7570b3", linestyle=":", linewidth=1.6, label=f"Nivel 1 Aislado ({level1_accuracy * 100:.1f}%)")
+    axes[0].axhline(react_accuracy * 100.0, color="#d95f02", linestyle="-.", linewidth=1.6, label=f"ReAct Aislado ({react_accuracy * 100:.1f}%)")
     axes[0].axvline(recommended_tau, color="#444444", linestyle="--", alpha=0.6, label=f"Umbral óptimo τ={recommended_tau:.2f}")
     axes[0].set_title("BFCL — Precisión del Sistema Híbrido vs. Umbral τ", fontsize=11, fontweight="bold")
     axes[0].set_xlabel("Umbral de Compuerta Estocástica τ", fontsize=10)
     axes[0].set_ylabel("Precisión (%)", fontsize=10)
-    axes[0].set_ylim(max(0.0, min(l1_isolated_acc, react_isolated_acc) * 100.0 - 15.0), 102)
+    axes[0].set_ylim(max(0.0, min(level1_accuracy, react_accuracy) * 100.0 - 15.0), 102)
     axes[0].grid(True, linestyle=":", alpha=0.5)
     axes[0].legend(loc="lower right", fontsize=8.5)
 
     ax2 = axes[1]
     ax2_twin = ax2.twinx()
-    line1 = ax2.plot(taus, eff_latencies, "o-", color="#d95f02", linewidth=2.3, label="Latencia Efectiva Media (ms)")
+    line1 = ax2.plot(taus, effective_latencies, "o-", color="#d95f02", linewidth=2.3, label="Latencia Efectiva Media (ms)")
     line2 = ax2_twin.plot(taus, dispatch_rates, "s--", color="#377eb8", linewidth=2.0, label="Despacho Directo Nivel 1 (%)")
     ax2.axvline(recommended_tau, color="#444444", linestyle="--", alpha=0.6)
     ax2.set_title("BFCL — Latencia Efectiva y Tasa de Despacho Nivel 1", fontsize=11, fontweight="bold")
@@ -304,8 +301,8 @@ def plot_hybrid_gate_tradeoff(
     ax2.grid(True, linestyle=":", alpha=0.5)
 
     lines = line1 + line2
-    labels = [l.get_label() for l in lines]
-    ax2.legend(lines, labels, loc="center left", fontsize=8.5)
+    legend_labels = [l.get_label() for l in lines]
+    ax2.legend(lines, legend_labels, loc="center left", fontsize=8.5)
 
     fig.tight_layout()
     fig.savefig(out_file)
@@ -314,9 +311,9 @@ def plot_hybrid_gate_tradeoff(
 
 
 def plot_bfcl_syntax_and_accuracy(
-    l1_acc: float,
-    hybrid_acc: float,
-    react_acc: float,
+    level1_accuracy: float,
+    hybrid_accuracy: float,
+    react_accuracy: float,
     react_invalid_rate: float,
     recommended_tau: float,
     output_path: str | Path,
@@ -333,7 +330,7 @@ def plot_bfcl_syntax_and_accuracy(
     ]
     colors = ["#377eb8", "#1b9e77", "#d95f02"]
 
-    accs = [l1_acc * 100.0, hybrid_acc * 100.0, react_acc * 100.0]
+    accs = [level1_accuracy * 100.0, hybrid_accuracy * 100.0, react_accuracy * 100.0]
     bars0 = axes[0].bar(systems, accs, color=colors, width=0.52, edgecolor="#222222")
     axes[0].set_title("BFCL — Precisión en Selección de API (%)", fontsize=11, fontweight="bold")
     axes[0].set_ylabel("Precisión (%)")
@@ -404,12 +401,12 @@ def evaluate_phase2(
     epochs: int = 3,
     batch_size: int = 8,
     recommended_tau: float = 0.75,
-    device: str | None = None,
+    device: str | torch.device | None = None,
 ) -> Phase2EvaluationReport:
     """Run complete Phase 2 evaluation: BFCL Hybrid Gate sweep, Tree Batching, and 3 figures."""
     res_path = Path(results_dir)
     res_path.mkdir(parents=True, exist_ok=True)
-    device_obj = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+    resolved_device = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
 
     benchmark = load_bfcl_benchmark(num_samples=200, ambiguous_ratio=0.30, seed=42)
 
@@ -418,63 +415,65 @@ def evaluate_phase2(
             decision_model,
             tokenizer,
             val_logits,
-            val_labels,
+            val_class_ids,
             test_logits,
-            test_labels,
-            test_ambiguous,
-            l1_lat,
-            l2_lat,
-            react_isolated_acc,
-            react_syntax_err,
-            react_halluc_err,
+            test_class_ids,
+            level1_latency_ms,
+            level2_latency_ms,
+            react_accuracy,
+            react_syntax_error_rate,
+            react_hallucination_rate,
         ) = train_and_collect_live_bfcl_logits(
             model_name_or_path=model_name_or_path,
-            output_dir=res_path,
-            device_obj=device_obj,
+            results_dir=res_path,
+            device=resolved_device,
             epochs=epochs,
             batch_size=batch_size,
         )
     else:
-        val_logits, val_labels, _ = generate_synthetic_bfcl_logits(benchmark, seed=42)
-        test_logits, test_labels, test_ambiguous = generate_synthetic_bfcl_logits(benchmark, seed=99)
+        val_logits, val_class_ids = generate_synthetic_bfcl_logits(benchmark, seed=42)
+        test_logits, test_class_ids = generate_synthetic_bfcl_logits(benchmark, seed=99)
 
         p1_bench_file = Path("results/phase1_banking77/benchmark_t1_vs_react.json")
         if p1_bench_file.exists():
             p1_data = json.loads(p1_bench_file.read_text(encoding="utf-8"))
-            l1_lat = float(p1_data["decision_t1"]["mean_latency_ms"])
-            l2_lat = float(p1_data["react_t_gt_1"]["mean_latency_ms"])
-            react_syntax_err = float(p1_data["react_t_gt_1"]["syntax_error_rate"])
-            react_halluc_err = float(p1_data["react_t_gt_1"]["hallucination_rate"])
+            level1_latency_ms = float(p1_data["decision_t1"]["mean_latency_ms"])
+            level2_latency_ms = float(p1_data["react_t_gt_1"]["mean_latency_ms"])
+            react_syntax_error_rate = float(p1_data["react_t_gt_1"]["syntax_error_rate"])
+            react_hallucination_rate = float(p1_data["react_t_gt_1"]["hallucination_rate"])
         else:
-            l1_lat = 193.9
-            l2_lat = 1125.9
-            react_syntax_err = 0.14
-            react_halluc_err = 0.08
-        react_isolated_acc = 0.78
+            level1_latency_ms = 193.9
+            level2_latency_ms = 1125.9
+            react_syntax_error_rate = 0.14
+            react_hallucination_rate = 0.08
+        react_accuracy = 0.78
 
-        tokenizer, option_ids, readout_id = setup_decision_tokenizer("gpt2", num_options=benchmark.num_options)
+        tokenizer, option_token_ids, readout_token_id = setup_decision_tokenizer("gpt2", num_options=benchmark.num_options)
         cfg = AutoConfig.from_pretrained("gpt2", vocab_size=len(tokenizer), n_layer=4, n_head=4, n_embd=128)
-        base_m = AutoModelForCausalLM.from_config(cfg)
-        decision_model = DecisionModel(base_model=base_m, option_token_ids=option_ids, readout_token_id=readout_id)
-        decision_model.to(device_obj)
+        base_model = AutoModelForCausalLM.from_config(cfg)
+        decision_model = DecisionModel(
+            base_model=base_model,
+            option_token_ids=option_token_ids,
+            readout_token_id=readout_token_id,
+        )
+        decision_model.to(resolved_device)
 
     scaler = TemperatureScaler(init_temperature=1.0)
     cal = scaler.fit(
         val_logits=val_logits,
-        val_class_idx_list=val_labels,
+        val_class_ids=val_class_ids,
         test_logits=test_logits,
-        test_class_idx_list=test_labels,
+        test_class_ids=test_class_ids,
     )
     assert cal.test_before is not None and cal.test_after is not None
 
     sweep = evaluate_hybrid_gate_sweep(
         level1_logits=test_logits,
-        class_idx_list=test_labels,
-        is_ambiguous_mask=test_ambiguous,
+        class_ids=test_class_ids,
         temperature=cal.temperature,
-        level1_latency_ms=l1_lat,
-        level2_react_latency_ms=l2_lat,
-        level2_react_accuracy_on_escalated=0.90,
+        level1_latency_ms=level1_latency_ms,
+        level2_latency_ms=level2_latency_ms,
+        level2_accuracy_on_escalated=0.90,
     )
 
     rec_point = min(sweep, key=lambda p: abs(p.tau - recommended_tau))
@@ -485,8 +484,8 @@ def evaluate_phase2(
         tokenizer=tokenizer,
         state_text=scenario_16.state_text,
         questions=scenario_16.questions,
-        option_names=[t.prompt_label for t in benchmark.tools],
-        device_obj=device_obj,
+        option_texts=benchmark.option_texts,
+        device=resolved_device,
         question_counts=(1, 2, 4, 8, 16),
         num_repeats=2,
     )
@@ -494,18 +493,18 @@ def evaluate_phase2(
     figures: list[str] = []
     fig1 = plot_hybrid_gate_tradeoff(
         sweep=sweep,
-        l1_isolated_acc=cal.test_after.accuracy,
-        react_isolated_acc=react_isolated_acc,
+        level1_accuracy=cal.test_after.accuracy,
+        react_accuracy=react_accuracy,
         recommended_tau=rec_point.tau,
         output_path=res_path / "hybrid_gate_tradeoff.png",
     )
     figures.append(str(fig1))
 
     fig2 = plot_bfcl_syntax_and_accuracy(
-        l1_acc=cal.test_after.accuracy,
-        hybrid_acc=rec_point.hybrid_total_accuracy,
-        react_acc=react_isolated_acc,
-        react_invalid_rate=react_syntax_err + react_halluc_err,
+        level1_accuracy=cal.test_after.accuracy,
+        hybrid_accuracy=rec_point.hybrid_total_accuracy,
+        react_accuracy=react_accuracy,
+        react_invalid_rate=react_syntax_error_rate + react_hallucination_rate,
         recommended_tau=rec_point.tau,
         output_path=res_path / "bfcl_syntax_and_accuracy.png",
     )
@@ -525,9 +524,9 @@ def evaluate_phase2(
         level1_isolated_accuracy=cal.test_after.accuracy,
         level1_ece_before=cal.test_before.ece,
         level1_ece_after=cal.test_after.ece,
-        react_isolated_accuracy=react_isolated_acc,
-        react_syntax_error_rate=react_syntax_err,
-        react_hallucination_rate=react_halluc_err,
+        react_isolated_accuracy=react_accuracy,
+        react_syntax_error_rate=react_syntax_error_rate,
+        react_hallucination_rate=react_hallucination_rate,
         hybrid_accuracy_at_recommended_tau=rec_point.hybrid_total_accuracy,
         hybrid_level1_coverage_at_recommended_tau=rec_point.level1_dispatch_rate,
         hybrid_effective_latency_ms_at_recommended_tau=rec_point.effective_latency_ms,

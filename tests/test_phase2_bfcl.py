@@ -44,18 +44,17 @@ class TestPhase2BFCLAndTreeBatching(unittest.TestCase):
         assert ex.correct_option_idx is not None
         self.assertEqual(
             ex.option_to_class[ex.correct_option_idx],
-            self.benchmark.samples[0].class_idx,
+            self.benchmark.samples[0].class_id,
         )
 
     def test_hybrid_gate_sweep_improves_accuracy_and_reduces_latency(self) -> None:
-        logits, labels, ambig = generate_synthetic_bfcl_logits(self.benchmark, seed=11)
+        logits, class_ids = generate_synthetic_bfcl_logits(self.benchmark, seed=11)
         sweep = evaluate_hybrid_gate_sweep(
             level1_logits=logits,
-            class_idx_list=labels,
-            is_ambiguous_mask=ambig,
+            class_ids=class_ids,
             temperature=1.5,
             level1_latency_ms=30.0,
-            level2_react_latency_ms=1000.0,
+            level2_latency_ms=1000.0,
         )
         self.assertGreaterEqual(len(sweep), 5)
 
@@ -69,13 +68,13 @@ class TestPhase2BFCLAndTreeBatching(unittest.TestCase):
 
     def test_tree_batching_2d_mask_and_logit_equivalence(self) -> None:
         options = ["get_balance", "lock_card", "transfer_funds", "dispute_charge"]
-        tokenizer, option_ids, readout_id = setup_decision_tokenizer("gpt2", num_options=len(options))
+        tokenizer, option_token_ids, readout_token_id = setup_decision_tokenizer("gpt2", num_options=len(options))
         cfg = AutoConfig.from_pretrained("gpt2", vocab_size=len(tokenizer), n_layer=2, n_head=2, n_embd=32)
-        base_m = AutoModelForCausalLM.from_config(cfg)
+        base_model = AutoModelForCausalLM.from_config(cfg)
         decision_model = DecisionModel(
-            base_model=base_m,
-            option_token_ids=option_ids,
-            readout_token_id=readout_id,
+            base_model=base_model,
+            option_token_ids=option_token_ids,
+            readout_token_id=readout_token_id,
         )
         decision_model.eval()
 
@@ -89,7 +88,7 @@ class TestPhase2BFCLAndTreeBatching(unittest.TestCase):
         packed = build_tree_batch(
             state_text=state,
             questions=questions,
-            option_names=options,
+            option_texts=options,
             tokenizer=tokenizer,
         )
 
@@ -110,9 +109,9 @@ class TestPhase2BFCLAndTreeBatching(unittest.TestCase):
             decision_model=decision_model,
             state_text=state,
             questions=questions,
-            option_names=options,
+            option_texts=options,
             tokenizer=tokenizer,
-            device_obj=torch.device("cpu"),
+            device=torch.device("cpu"),
         )
         self.assertEqual(tree_logits.shape, (3, 4))
         self.assertTrue(torch.allclose(tree_logits, naive_logits, atol=1e-4))
@@ -131,8 +130,8 @@ class TestPhase2BFCLAndTreeBatching(unittest.TestCase):
         qwen_base = Qwen2ForCausalLM(qwen_cfg)
         qwen_dm = DecisionModel(
             base_model=qwen_base,
-            option_token_ids=option_ids,
-            readout_token_id=readout_id,
+            option_token_ids=option_token_ids,
+            readout_token_id=readout_token_id,
         )
         qwen_dm.eval()
         qwen_tree = run_tree_batched_forward(qwen_dm, packed)
@@ -140,9 +139,9 @@ class TestPhase2BFCLAndTreeBatching(unittest.TestCase):
             decision_model=qwen_dm,
             state_text=state,
             questions=questions,
-            option_names=options,
+            option_texts=options,
             tokenizer=tokenizer,
-            device_obj=torch.device("cpu"),
+            device=torch.device("cpu"),
         )
         self.assertTrue(torch.allclose(qwen_tree, qwen_naive, atol=1e-4))
 

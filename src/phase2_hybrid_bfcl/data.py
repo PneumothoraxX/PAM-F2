@@ -30,7 +30,7 @@ class BFCLQuerySample:
     """Single function-calling evaluation sample (clear or ambiguous/multi-constraint)."""
 
     query: str
-    class_idx: int
+    class_id: int
     is_ambiguous: bool
     required_arguments: dict[str, str]
     domain: str
@@ -42,7 +42,7 @@ class BFCLTreeScenario:
 
     state_text: str
     questions: list[str]
-    class_idx_list: list[int]
+    class_ids: list[int]
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ class BFCLBenchmarkData:
         return [t.name for t in self.tools]
 
     @property
-    def option_signature_labels(self) -> list[str]:
+    def option_texts(self) -> list[str]:
         return [t.prompt_label for t in self.tools]
 
     @property
@@ -169,7 +169,7 @@ def load_bfcl_benchmark(
         samples.append(
             BFCLQuerySample(
                 query=query,
-                class_idx=tool.tool_id,
+                class_id=tool.tool_id,
                 is_ambiguous=False,
                 required_arguments={"account_id": acc, "amount": amt},
                 domain=tool.domain,
@@ -177,12 +177,12 @@ def load_bfcl_benchmark(
         )
 
     for j in range(num_ambiguous):
-        tpl_q, target_id, dom = _AMBIGUOUS_TEMPLATES[j % len(_AMBIGUOUS_TEMPLATES)]
+        tpl_q, class_id, dom = _AMBIGUOUS_TEMPLATES[j % len(_AMBIGUOUS_TEMPLATES)]
         query = f"{tpl_q} (Case #{j + 1})"
         samples.append(
             BFCLQuerySample(
                 query=query,
-                class_idx=target_id,
+                class_id=class_id,
                 is_ambiguous=True,
                 required_arguments={"case_id": str(j + 1)},
                 domain=dom,
@@ -225,7 +225,7 @@ def load_bfcl_benchmark(
         BFCLTreeScenario(
             state_text=shared_state,
             questions=[q for q, _ in tree_questions[:m]],
-            class_idx_list=[cid for _, cid in tree_questions[:m]],
+            class_ids=[cid for _, cid in tree_questions[:m]],
         )
         for m in (1, 2, 4, 8, 16)
     ]
@@ -244,11 +244,11 @@ def format_bfcl_decision_prompt(
     rng: random.Random | None = None,
 ) -> DecisionExample:
     """Format a BFCL function-calling sample into a single-pass (T=1) decision prompt."""
-    option_labels = [t.prompt_label for t in tools]
+    option_texts = [t.prompt_label for t in tools]
     return format_decision_prompt(
         query=sample.query,
-        option_names=option_labels,
-        class_idx=sample.class_idx,
+        option_names=option_texts,
+        class_id=sample.class_id,
         shuffle_options=shuffle_options,
         rng=rng,
         humanize_labels=False,

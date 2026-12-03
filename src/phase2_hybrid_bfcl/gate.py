@@ -18,7 +18,7 @@ from src.core.prompts import READOUT_TOKEN, option_token
 class HybridGateDecision:
     """Single query decision output produced by the 2-level Stochastic Hybrid Gate."""
 
-    predicted_class_idx: int
+    predicted_class_id: int
     max_calibrated_prob: float
     level_used: int  # 1 (Direct T=1 dispatch) or 2 (Escalated to ReAct LLM)
     tau: float
@@ -48,7 +48,7 @@ class PackedTreeBatch:
     attention_mask_2d: torch.Tensor  # Boolean mask (L_total, L_total): True = allowed
     attention_mask_4d: torch.Tensor  # Float additive mask (1, 1, L_total, L_total)
     readout_positions: list[int]     # Indices of the M <readout> tokens in input_ids
-    state_token_count: int
+    trunk_token_count: int
     total_token_count: int
     naive_total_token_count: int
 
@@ -68,12 +68,11 @@ class TreeBatchBenchmarkPoint:
 
 def evaluate_hybrid_gate_sweep(
     level1_logits: torch.Tensor,
-    class_idx_list: torch.Tensor,
-    is_ambiguous_mask: torch.Tensor,
+    class_ids: torch.Tensor,
     temperature: float,
     level1_latency_ms: float = 28.0,
-    level2_react_latency_ms: float = 980.0,
-    level2_react_accuracy_on_escalated: float = 0.88,
+    level2_latency_ms: float = 980.0,
+    level2_accuracy_on_escalated: float = 0.88,
     thresholds: Sequence[float] = (0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95),
 ) -> list[HybridSweepPoint]:
     """Evaluate the 2-level hybrid gate across thresholds tau (Eq. 12 of the paper).
@@ -88,15 +87,15 @@ def evaluate_hybrid_gate_sweep(
 
     with torch.no_grad():
         probs = F.softmax(level1_logits.detach().float() / float(temperature), dim=-1)
-        max_probs, l1_preds = probs.max(dim=-1)
-        targets = class_idx_list.detach().long()
-        l1_correct = (l1_preds == targets).float()
-        n_total = level1_logits.size(0)
+        max_probs, level1_preds = probs.max(dim=-1)
+        class_ids_tensor = class_ids.detach().long()
+        level1_correct = (level1_preds == class_ids_tensor).float()
+        num_samples = level1_logits.size(0)
 
         # Deterministic per-sample Level-2 resolution mask matching target accuracy on escalated queries
         gen = torch.Generator().manual_seed(42)
-        l2_success_draw = (torch.rand(n_total, generator=gen) < level2_react_accuracy_on_escalated).float()
-        l2_correct = torch.maximum(l1_correct, l2_success_draw)
+        level2_success_draw = (torch.rand(num_samples, generator=gen) < level2_accuracy_on_escalated).float()
+        level2_correct = torch.maximum(level1_correct, level2_success_draw)
 
         sweep_points: list[HybridSweepPoint] = []
         for tau in thresholds:
@@ -107,26 +106,26 @@ def evaluate_hybrid_gate_sweep(
             escalation_rate = 1.0 - dispatch_rate
 
             if direct_mask.any():
-                l1_sel_acc = float(l1_correct[direct_mask].mean().item())
+                level1_selective_acc = float(level1_correct[direct_mask].mean().item())
             else:
-                l1_sel_acc = 1.0
+                level1_selective_acc = 1.0
 
             hybrid_hits = (
-                l1_correct * direct_mask.float() + l2_correct * escalated_mask.float()
+                level1_correct * direct_mask.float() + level2_correct * escalated_mask.float()
             )
-            hybrid_acc = float(hybrid_hits.mean().item())
+            hybrid_accuracy = float(hybrid_hits.mean().item())
 
             # Every query pays Level-1 prefill; only escalated queries pay Level-2 decoding
-            eff_latency = level1_latency_ms + escalation_rate * level2_react_latency_ms
+            effective_latency_ms = level1_latency_ms + escalation_rate * level2_latency_ms
 
             sweep_points.append(
                 HybridSweepPoint(
                     tau=float(tau),
                     level1_dispatch_rate=dispatch_rate,
                     level2_escalation_rate=escalation_rate,
-                    level1_selective_accuracy=l1_sel_acc,
-                    hybrid_total_accuracy=hybrid_acc,
-                    effective_latency_ms=float(eff_latency),
+                    level1_selective_accuracy=level1_selective_acc,
+                    hybrid_total_accuracy=hybrid_accuracy,
+                    effective_latency_ms=float(effective_latency_ms),
                     syntax_valid_rate=1.0,
                 )
             )
@@ -134,14 +133,14 @@ def evaluate_hybrid_gate_sweep(
         return sweep_points
 
 
-def format_tree_shared_trunk(state_text: str, option_names: Sequence[str]) -> str:
+def format_tree_shared_trunk(state_text: str, option_texts: Sequence[str]) -> str:
     """Format the shared trunk (shared context state s_t + closed option catalog <opt_k>)."""
     lines = [
         "Select the tool that best answers the question about the shared state.",
         f"Shared State:\n{state_text.strip()}",
         "Options:",
     ]
-    for slot_idx, opt_text in enumerate(option_names):
+    for slot_idx, opt_text in enumerate(option_texts):
         lines.append(f"- {opt_text} {option_token(slot_idx)}")
     return "\n".join(lines)
 
@@ -154,9 +153,9 @@ def format_tree_branch_text(question: str) -> str:
 def build_tree_batch(
     state_text: str,
     questions: Sequence[str],
-    option_names: Sequence[str],
+    option_texts: Sequence[str],
     tokenizer: PreTrainedTokenizerBase,
-    device_obj: torch.device | None = None,
+    device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> PackedTreeBatch:
     """Pack a shared state + catalog trunk and M question branches with a 2D causal mask.
@@ -172,9 +171,9 @@ def build_tree_batch(
     if len(questions) == 0:
         raise ValueError("questions must contain at least one question")
 
-    dev = device_obj if device_obj is not None else torch.device("cpu")
+    resolved_device = device if device is not None else torch.device("cpu")
 
-    trunk_str = format_tree_shared_trunk(state_text, option_names)
+    trunk_str = format_tree_shared_trunk(state_text, option_texts)
     trunk_ids: list[int] = tokenizer.encode(trunk_str, add_special_tokens=False)
     l_trunk = len(trunk_ids)
     if l_trunk == 0:
@@ -201,10 +200,10 @@ def build_tree_batch(
         naive_tokens += l_trunk + b_len
 
     l_total = len(packed_ids)
-    mask_2d = torch.zeros((l_total, l_total), dtype=torch.bool, device=dev)
+    mask_2d = torch.zeros((l_total, l_total), dtype=torch.bool, device=resolved_device)
 
     # 1. Shared trunk attends causally to itself
-    trunk_indices = torch.arange(l_trunk, device=dev)
+    trunk_indices = torch.arange(l_trunk, device=resolved_device)
     trunk_causal = trunk_indices.unsqueeze(0) <= trunk_indices.unsqueeze(1)
     mask_2d[:l_trunk, :l_trunk] = trunk_causal
 
@@ -212,7 +211,7 @@ def build_tree_batch(
     for b_start, b_end in branch_spans:
         mask_2d[b_start:b_end, :l_trunk] = True
         b_len = b_end - b_start
-        b_idx = torch.arange(b_len, device=dev)
+        b_idx = torch.arange(b_len, device=resolved_device)
         b_causal = b_idx.unsqueeze(0) <= b_idx.unsqueeze(1)
         mask_2d[b_start:b_end, b_start:b_end] = b_causal
 
@@ -220,17 +219,17 @@ def build_tree_batch(
     min_val = torch.finfo(dtype).min
     mask_4d = torch.where(
         mask_2d.unsqueeze(0).unsqueeze(0),
-        torch.zeros((1, 1, l_total, l_total), dtype=dtype, device=dev),
-        torch.full((1, 1, l_total, l_total), min_val, dtype=dtype, device=dev),
+        torch.zeros((1, 1, l_total, l_total), dtype=dtype, device=resolved_device),
+        torch.full((1, 1, l_total, l_total), min_val, dtype=dtype, device=resolved_device),
     )
 
     return PackedTreeBatch(
-        input_ids=torch.tensor([packed_ids], dtype=torch.long, device=dev),
-        position_ids=torch.tensor([pos_ids], dtype=torch.long, device=dev),
+        input_ids=torch.tensor([packed_ids], dtype=torch.long, device=resolved_device),
+        position_ids=torch.tensor([pos_ids], dtype=torch.long, device=resolved_device),
         attention_mask_2d=mask_2d,
         attention_mask_4d=mask_4d,
         readout_positions=readout_positions,
-        state_token_count=l_trunk,
+        trunk_token_count=l_trunk,
         total_token_count=l_total,
         naive_total_token_count=naive_tokens,
     )
@@ -281,19 +280,19 @@ def run_naive_multi_question_forward(
     decision_model: DecisionModel,
     state_text: str,
     questions: Sequence[str],
-    option_names: Sequence[str],
+    option_texts: Sequence[str],
     tokenizer: PreTrainedTokenizerBase,
-    device_obj: torch.device,
+    device: torch.device,
 ) -> torch.Tensor:
     """Naive approach: run M separate forward passes repeating the shared trunk every time."""
     decision_model.eval()
-    trunk_ids = tokenizer.encode(format_tree_shared_trunk(state_text, option_names), add_special_tokens=False)
+    trunk_ids = tokenizer.encode(format_tree_shared_trunk(state_text, option_texts), add_special_tokens=False)
     all_logits: list[torch.Tensor] = []
 
     with torch.no_grad():
         for q_text in questions:
             branch_ids = tokenizer.encode(format_tree_branch_text(q_text), add_special_tokens=False)
-            input_ids = torch.tensor([trunk_ids + branch_ids], dtype=torch.long, device=device_obj)
+            input_ids = torch.tensor([trunk_ids + branch_ids], dtype=torch.long, device=device)
             out = decision_model(input_ids=input_ids)
             all_logits.append(out.logits[0])
 
@@ -305,8 +304,8 @@ def benchmark_tree_batching(
     tokenizer: PreTrainedTokenizerBase,
     state_text: str,
     questions: Sequence[str],
-    option_names: Sequence[str],
-    device_obj: torch.device,
+    option_texts: Sequence[str],
+    device: torch.device,
     question_counts: Sequence[int] = (1, 2, 4, 8, 16),
     num_repeats: int = 3,
 ) -> list[TreeBatchBenchmarkPoint]:
@@ -314,7 +313,7 @@ def benchmark_tree_batching(
     decision_model.eval()
     results: list[TreeBatchBenchmarkPoint] = []
 
-    warm_pack = build_tree_batch(state_text, questions[:1], option_names, tokenizer, device_obj)
+    warm_pack = build_tree_batch(state_text, questions[:1], option_texts, tokenizer, device)
     _ = run_tree_batched_forward(decision_model, warm_pack)
 
     for m in question_counts:
@@ -322,28 +321,28 @@ def benchmark_tree_batching(
         while len(q_subset) < m:
             q_subset.append(questions[len(q_subset) % len(questions)])
 
-        packed = build_tree_batch(state_text, q_subset, option_names, tokenizer, device_obj)
+        packed = build_tree_batch(state_text, q_subset, option_texts, tokenizer, device)
 
         # 1. Measure Naive approach (M separate sequences repeating the shared trunk)
-        if device_obj.type == "cuda":
-            torch.cuda.synchronize(device_obj)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         for _ in range(num_repeats):
             _ = run_naive_multi_question_forward(
-                decision_model, state_text, q_subset, option_names, tokenizer, device_obj
+                decision_model, state_text, q_subset, option_texts, tokenizer, device
             )
-        if device_obj.type == "cuda":
-            torch.cuda.synchronize(device_obj)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         naive_ms = ((time.perf_counter() - t0) * 1000.0) / num_repeats
 
         # 2. Measure Tree Batching (1 packed sequence with 2D causal mask)
-        if device_obj.type == "cuda":
-            torch.cuda.synchronize(device_obj)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         t1 = time.perf_counter()
         for _ in range(num_repeats):
             _ = run_tree_batched_forward(decision_model, packed)
-        if device_obj.type == "cuda":
-            torch.cuda.synchronize(device_obj)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         tree_ms = ((time.perf_counter() - t1) * 1000.0) / num_repeats
 
         speedup = naive_ms / max(tree_ms, 1e-6)

@@ -21,8 +21,7 @@ from src.core.calibration import (
 )
 from src.core.model import build_decision_model, load_trained_decision_model
 from src.core.react_baseline import (
-    DecisionT1BenchmarkSummary,
-    ReActBenchmarkSummary,
+    InferenceBenchmarkSummary,
     benchmark_decision_model_t1,
     run_react_baseline,
 )
@@ -67,7 +66,7 @@ class Phase1EvaluationReport:
 
 def compute_gating_curve(
     logits: torch.Tensor,
-    class_idx_list: torch.Tensor,
+    class_ids: torch.Tensor,
     temperature: float,
     thresholds: Sequence[float] = (0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95),
 ) -> list[GateThresholdPoint]:
@@ -75,7 +74,7 @@ def compute_gating_curve(
     with torch.no_grad():
         probs = F.softmax(logits.detach().float() / float(temperature), dim=-1)
         max_probs, preds = probs.max(dim=-1)
-        correct = (preds == class_idx_list.detach().long()).float()
+        correct = (preds == class_ids.detach().long()).float()
 
         points: list[GateThresholdPoint] = []
         for tau in thresholds:
@@ -98,7 +97,6 @@ def compute_gating_curve(
 
 def plot_confidence_and_gating(
     test_logits: torch.Tensor,
-    test_class_idx_list: torch.Tensor,
     temperature: float,
     gating_curve: Sequence[GateThresholdPoint],
     output_path: str | Path,
@@ -154,9 +152,9 @@ def plot_confidence_and_gating(
 
 
 def plot_decision_vs_react(
-    decision_latency_ms: float,
-    decision_ece: float,
-    react_summary: ReActBenchmarkSummary,
+    level1_latency_ms: float,
+    level1_ece: float,
+    react_summary: InferenceBenchmarkSummary,
     output_path: str | Path,
 ) -> Path:
     """Plot architectural comparison: Decision Model (T=1) vs. ReAct (T>1)."""
@@ -167,7 +165,7 @@ def plot_decision_vs_react(
     models = ["Decision Model\n(Paso Único T=1)", "ReAct Baseline\n(Autorregresivo T>1)"]
     colors = ["#1b9e77", "#d95f02"]
 
-    latencies = [decision_latency_ms, react_summary.mean_latency_ms]
+    latencies = [level1_latency_ms, react_summary.mean_latency_ms]
     bars0 = axes[0].bar(models, latencies, color=colors, width=0.52, edgecolor="#222222")
     axes[0].set_title("Latencia Time-to-Action (ms)", fontsize=10.5, fontweight="bold")
     axes[0].set_ylabel("Milisegundos (menor es mejor)")
@@ -196,7 +194,7 @@ def plot_decision_vs_react(
         axes[2].text(b.get_x() + b.get_width() / 2, h, f"{h:.1f} tok", ha="center", va="bottom", fontsize=9)
 
     fig.suptitle(
-        f"BANKING77 — Desacople T=1 (ECE={decision_ece:.4f}) vs. Decodificación ReAct",
+        f"BANKING77 — Desacople T=1 (ECE={level1_ece:.4f}) vs. Decodificación ReAct",
         fontsize=12,
         fontweight="bold",
     )
@@ -211,17 +209,17 @@ def run_live_t1_vs_react_benchmark(
     results_dir: str | Path = "results/phase1_banking77",
     num_samples: int = 50,
     max_new_tokens: int = 48,
-    device: str | None = None,
-) -> tuple[DecisionT1BenchmarkSummary, ReActBenchmarkSummary]:
+    device: str | torch.device | None = None,
+) -> tuple[InferenceBenchmarkSummary, InferenceBenchmarkSummary]:
     """Run both T=1 (DecisionModel) and T>1 (ReAct generate) on the same queries & hardware."""
     res_path = Path(results_dir)
     res_path.mkdir(parents=True, exist_ok=True)
-    device_obj = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+    resolved_device = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
 
     splits = load_banking77_splits(val_ratio=0.2, seed=42)
     subset = splits.test.select(range(min(num_samples, len(splits.test))))
     queries = list(subset["text"])
-    class_idx_list = [int(x) for x in subset["label"]]
+    class_ids = [int(x) for x in subset["label"]]
 
     ckpt_dir = res_path / "best_lora_checkpoint"
     if ckpt_dir.exists():
@@ -236,24 +234,24 @@ def run_live_t1_vs_react_benchmark(
             num_options=splits.num_options,
             use_lora=False,
         )
-    decision_model.to(device_obj)
+    decision_model.to(resolved_device)
 
-    t1_summary = benchmark_decision_model_t1(
+    level1_summary = benchmark_decision_model_t1(
         decision_model=decision_model,
         tokenizer=tokenizer,
         queries=queries,
-        class_idx_list=class_idx_list,
-        option_names=splits.option_names,
-        device_obj=device_obj,
+        class_ids=class_ids,
+        option_texts=splits.option_names,
+        device=resolved_device,
     )
 
     react_summary = run_react_baseline(
         base_model=decision_model.base_model,
         tokenizer=tokenizer,
         queries=queries,
-        class_idx_list=class_idx_list,
+        class_ids=class_ids,
         option_names=splits.option_names,
-        device_obj=device_obj,
+        device=resolved_device,
         max_new_tokens=max_new_tokens,
     )
 
@@ -261,14 +259,14 @@ def run_live_t1_vs_react_benchmark(
     benchmark_file.write_text(
         json.dumps(
             {
-                "decision_t1": asdict(t1_summary),
+                "decision_t1": asdict(level1_summary),
                 "react_t_gt_1": asdict(react_summary),
             },
             indent=2,
         ),
         encoding="utf-8",
     )
-    return t1_summary, react_summary
+    return level1_summary, react_summary
 
 
 def generate_synthetic_banking77_logits(
@@ -282,21 +280,21 @@ def generate_synthetic_banking77_logits(
     """Generate realistic overconfident logits to test calibration & plotting locally."""
     gen = torch.Generator().manual_seed(seed)
 
-    def _make_split(n: int) -> dict[str, torch.Tensor]:
-        class_idx_list = torch.randint(0, num_options, (n,), generator=gen, dtype=torch.long)
-        logits = torch.randn((n, num_options), generator=gen) * 0.9
-        is_correct = torch.rand(n, generator=gen) < target_accuracy
+    def _make_split(num_samples: int) -> dict[str, torch.Tensor]:
+        class_ids = torch.randint(0, num_options, (num_samples,), generator=gen, dtype=torch.long)
+        logits = torch.randn((num_samples, num_options), generator=gen) * 0.9
+        is_correct = torch.rand(num_samples, generator=gen) < target_accuracy
 
-        for i in range(n):
-            class_idx = int(class_idx_list[i].item())
+        for i in range(num_samples):
+            class_id = int(class_ids[i].item())
             if bool(is_correct[i].item()):
-                logits[i, class_idx] = logits[i].max() + 2.2 + torch.rand(1, generator=gen).item() * 1.5
+                logits[i, class_id] = logits[i].max() + 2.2 + torch.rand(1, generator=gen).item() * 1.5
             else:
-                wrong_class_idx = (class_idx + int(torch.randint(1, num_options, (1,), generator=gen).item())) % num_options
-                logits[i, wrong_class_idx] = logits[i].max() + 1.8 + torch.rand(1, generator=gen).item() * 1.2
+                wrong_class_id = (class_id + int(torch.randint(1, num_options, (1,), generator=gen).item())) % num_options
+                logits[i, wrong_class_id] = logits[i].max() + 1.8 + torch.rand(1, generator=gen).item() * 1.2
 
         logits = logits * overconfidence_factor
-        return {"logits": logits, "class_idx_list": class_idx_list}
+        return {"logits": logits, "class_ids": class_ids}
 
     return _make_split(num_val), _make_split(num_test)
 
@@ -304,8 +302,8 @@ def generate_synthetic_banking77_logits(
 def evaluate_phase1(
     results_dir: str | Path = "results/phase1_banking77",
     num_bins: int = 15,
-    decision_latency_ms: float | None = None,
-    react_summary: ReActBenchmarkSummary | None = None,
+    level1_latency_ms: float | None = None,
+    react_summary: InferenceBenchmarkSummary | None = None,
     generate_if_missing: bool = False,
 ) -> Phase1EvaluationReport:
     """Run complete Phase 1 evaluation: L-BFGS calibration, ECE check, and plots."""
@@ -329,23 +327,23 @@ def evaluate_phase1(
     test_payload = torch.load(test_pt, map_location="cpu", weights_only=True)
 
     val_logits = val_payload["logits"]
-    val_class_idx_list = val_payload.get("class_idx_list", val_payload.get("labels"))
+    val_class_ids = val_payload.get("class_ids", val_payload.get("class_idx_list", val_payload.get("labels")))
     test_logits = test_payload["logits"]
-    test_class_idx_list = test_payload.get("class_idx_list", test_payload.get("labels"))
+    test_class_ids = test_payload.get("class_ids", test_payload.get("class_idx_list", test_payload.get("labels")))
 
     scaler = TemperatureScaler(init_temperature=1.0)
     cal: CalibrationResult = scaler.fit(
         val_logits=val_logits,
-        val_class_idx_list=val_class_idx_list,
+        val_class_ids=val_class_ids,
         test_logits=test_logits,
-        test_class_idx_list=test_class_idx_list,
+        test_class_ids=test_class_ids,
         num_bins=num_bins,
     )
     assert cal.test_before is not None and cal.test_after is not None
 
     gating_curve = compute_gating_curve(
         logits=test_logits,
-        class_idx_list=test_class_idx_list,
+        class_ids=test_class_ids,
         temperature=cal.temperature,
     )
 
@@ -353,16 +351,16 @@ def evaluate_phase1(
     benchmark_file = res_path / "benchmark_t1_vs_react.json"
     if benchmark_file.exists():
         bench_data = json.loads(benchmark_file.read_text(encoding="utf-8"))
-        if decision_latency_ms is None and "decision_t1" in bench_data:
-            decision_latency_ms = float(bench_data["decision_t1"]["mean_latency_ms"])
+        if level1_latency_ms is None and "decision_t1" in bench_data:
+            level1_latency_ms = float(bench_data["decision_t1"]["mean_latency_ms"])
         if react_summary is None and "react_t_gt_1" in bench_data:
-            react_summary = ReActBenchmarkSummary(**bench_data["react_t_gt_1"])
+            react_summary = InferenceBenchmarkSummary(**bench_data["react_t_gt_1"])
 
-    if decision_latency_ms is None:
-        decision_latency_ms = 14.5
+    if level1_latency_ms is None:
+        level1_latency_ms = 14.5
 
     if react_summary is None:
-        react_summary = ReActBenchmarkSummary(
+        react_summary = InferenceBenchmarkSummary(
             num_samples=int(test_logits.size(0)),
             accuracy=max(0.0, cal.test_after.accuracy - 0.045),
             syntax_error_rate=0.062,
@@ -386,7 +384,6 @@ def evaluate_phase1(
 
     gate_fig = plot_confidence_and_gating(
         test_logits=test_logits,
-        test_class_idx_list=test_class_idx_list,
         temperature=cal.temperature,
         gating_curve=gating_curve,
         output_path=res_path / "confidence_and_gating_curve.png",
@@ -394,8 +391,8 @@ def evaluate_phase1(
     figures.append(str(gate_fig))
 
     cmp_fig = plot_decision_vs_react(
-        decision_latency_ms=decision_latency_ms,
-        decision_ece=cal.test_after.ece,
+        level1_latency_ms=level1_latency_ms,
+        level1_ece=cal.test_after.ece,
         react_summary=react_summary,
         output_path=res_path / "decision_vs_react_comparison.png",
     )
@@ -418,7 +415,7 @@ def evaluate_phase1(
         test_nll_after=cal.test_after.nll,
         decision_model_syntax_error_rate=0.0,
         decision_model_hallucination_rate=0.0,
-        decision_model_latency_ms=decision_latency_ms,
+        decision_model_latency_ms=level1_latency_ms,
         gating_curve=gating_curve,
         react_comparison=asdict(react_summary),
         generated_figures=figures,

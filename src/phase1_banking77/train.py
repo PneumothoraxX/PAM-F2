@@ -65,7 +65,7 @@ class Banking77DecisionDataset(TorchDataset[DecisionExample]):
         return format_decision_prompt(
             query=row["text"],
             option_names=self.option_names,
-            class_idx=int(row["label"]),
+            class_id=int(row["label"]),
             shuffle_options=self.shuffle_options,
             rng=rng,
             humanize_labels=self.humanize_labels,
@@ -121,12 +121,12 @@ class DecisionDataCollator:
 def evaluate_split(
     decision_model: DecisionModel,
     dataloader: DataLoader,
-    device_obj: torch.device,
+    device: torch.device,
 ) -> tuple[float, float, torch.Tensor, torch.Tensor]:
-    """Evaluate loss, accuracy, and collect raw logits + true class indices.
+    """Evaluate loss, accuracy, and collect raw logits + true class IDs.
 
     Returns:
-        (avg_loss, accuracy, all_logits, class_idx_list)
+        (avg_loss, accuracy, all_logits, class_ids)
         all_logits are remapped to standard 0..K-1 class space.
     """
     decision_model.eval()
@@ -135,17 +135,17 @@ def evaluate_split(
     correct = 0
 
     collected_canonical_logits = []
-    collected_class_idx_list = []
+    collected_class_ids = []
 
-    use_amp = device_obj.type == "cuda"
+    use_amp = device.type == "cuda"
 
     with torch.no_grad():
         for batch in dataloader:
-            input_ids = batch.input_ids.to(device_obj)
-            attention_mask = batch.attention_mask.to(device_obj)
-            correct_option_idx = batch.correct_option_idx.to(device_obj)
+            input_ids = batch.input_ids.to(device)
+            attention_mask = batch.attention_mask.to(device)
+            correct_option_idx = batch.correct_option_idx.to(device)
 
-            with torch.amp.autocast(device_type=device_obj.type, dtype=torch.float16, enabled=use_amp):
+            with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                 out = decision_model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
@@ -161,31 +161,31 @@ def evaluate_split(
             preds = logits_cpu.argmax(dim=-1)
             correct += (preds == batch.correct_option_idx).sum().item()
 
-            # Remap logits from shuffled slot order to canonical class indices (0..76)
+            # Remap logits from shuffled slot order to canonical class IDs (0..K-1)
             num_options = decision_model.num_options
             canonical_logits = torch.empty((batch_size, num_options), dtype=torch.float32)
-            batch_class_idx_list = torch.empty(batch_size, dtype=torch.long)
+            batch_class_ids = torch.empty(batch_size, dtype=torch.long)
 
             for b in range(batch_size):
                 option_to_class = batch.option_to_class[b]
-                for slot_idx, class_idx in enumerate(option_to_class):
-                    canonical_logits[b, class_idx] = logits_cpu[b, slot_idx]
+                for slot_idx, class_id in enumerate(option_to_class):
+                    canonical_logits[b, class_id] = logits_cpu[b, slot_idx]
                 sample_correct_option_idx = batch.correct_option_idx[b].item()
-                batch_class_idx_list[b] = (
+                batch_class_ids[b] = (
                     option_to_class[sample_correct_option_idx]
                     if sample_correct_option_idx >= 0
                     else -1
                 )
 
             collected_canonical_logits.append(canonical_logits)
-            collected_class_idx_list.append(batch_class_idx_list)
+            collected_class_ids.append(batch_class_ids)
 
     avg_loss = total_loss / total_samples if total_samples > 0 else 0.0
     accuracy = correct / total_samples if total_samples > 0 else 0.0
     all_logits = torch.cat(collected_canonical_logits, dim=0)
-    class_idx_list = torch.cat(collected_class_idx_list, dim=0)
+    class_ids = torch.cat(collected_class_ids, dim=0)
 
-    return avg_loss, accuracy, all_logits, class_idx_list
+    return avg_loss, accuracy, all_logits, class_ids
 
 
 def train_banking77(
@@ -195,7 +195,7 @@ def train_banking77(
     batch_size: int = 4,
     lr: float = 3e-4,
     max_length: int = 512,
-    device: str | None = None,
+    device: str | torch.device | None = None,
     val_ratio: float = 0.2,
     seed: int = 42,
     limit_train_samples: int | None = None,
@@ -205,11 +205,11 @@ def train_banking77(
     out_path.mkdir(parents=True, exist_ok=True)
 
     if device is None:
-        device_obj = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        resolved_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
-        device_obj = torch.device(device)
+        resolved_device = torch.device(device)
 
-    print(f"[*] Usando dispositivo: {device_obj}")
+    print(f"[*] Usando dispositivo: {resolved_device}")
 
     # 1. Dataset splits
     splits: Banking77Splits = load_banking77_splits(val_ratio=val_ratio, seed=seed)
@@ -217,7 +217,7 @@ def train_banking77(
     if limit_train_samples is not None:
         train_hf = train_hf.select(range(min(limit_train_samples, len(train_hf))))
 
-    # Barajar el orden de las opciones solo durante el entrenamiento para evitar sesgo posicional
+    # Shuffle option order only during training to prevent positional bias
     train_ds = Banking77DecisionDataset(train_hf, splits.option_names, shuffle_options=True, seed=seed)
     # Val and test evaluated canonically (no shuffle needed)
     val_ds = Banking77DecisionDataset(splits.val, splits.option_names, shuffle_options=False, seed=seed)
@@ -230,7 +230,7 @@ def train_banking77(
         num_options=splits.num_options,
         use_lora=True,
     )
-    decision_model.to(device_obj)
+    decision_model.to(resolved_device)
 
     collator = DecisionDataCollator(tokenizer=tokenizer, max_length=max_length)
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collator)
@@ -244,7 +244,7 @@ def train_banking77(
     # 4. Training loop
     print(f"[*] Iniciando entrenamiento ({epochs} épocas, {len(train_ds)} ejemplos de train)...")
     best_val_acc = 0.0
-    use_amp = device_obj.type == "cuda"
+    use_amp = resolved_device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     for epoch in range(epochs):
@@ -256,11 +256,11 @@ def train_banking77(
         pbar = tqdm(train_loader, desc=f"Época {epoch + 1}/{epochs}")
         for batch in pbar:
             optimizer.zero_grad()
-            input_ids = batch.input_ids.to(device_obj)
-            attention_mask = batch.attention_mask.to(device_obj)
-            correct_option_idx = batch.correct_option_idx.to(device_obj)
+            input_ids = batch.input_ids.to(resolved_device)
+            attention_mask = batch.attention_mask.to(resolved_device)
+            correct_option_idx = batch.correct_option_idx.to(resolved_device)
 
-            with torch.amp.autocast(device_type=device_obj.type, dtype=torch.float16, enabled=use_amp):
+            with torch.amp.autocast(device_type=resolved_device.type, dtype=torch.float16, enabled=use_amp):
                 out = decision_model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
@@ -277,7 +277,7 @@ def train_banking77(
 
         elapsed = time.time() - start_time
         avg_train_loss = total_loss / len(train_loader)
-        val_loss, val_acc, _, _ = evaluate_split(decision_model, val_loader, device_obj)
+        val_loss, val_acc, _, _ = evaluate_split(decision_model, val_loader, resolved_device)
 
         print(
             f"Epoch {epoch + 1:02d} | Train Loss: {avg_train_loss:.4f} | "
@@ -291,11 +291,11 @@ def train_banking77(
 
     # 5. Export val and test logits for Phase 1 calibration & evaluation
     print("[*] Exportando logits crudos para calibración L-BFGS y evaluación final...")
-    val_loss, val_acc, val_logits, val_class_idx_list = evaluate_split(decision_model, val_loader, device_obj)
-    test_loss, test_acc, test_logits, test_class_idx_list = evaluate_split(decision_model, test_loader, device_obj)
+    val_loss, val_acc, val_logits, val_class_ids = evaluate_split(decision_model, val_loader, resolved_device)
+    test_loss, test_acc, test_logits, test_class_ids = evaluate_split(decision_model, test_loader, resolved_device)
 
-    torch.save({"logits": val_logits, "class_idx_list": val_class_idx_list}, out_path / "val_logits.pt")
-    torch.save({"logits": test_logits, "class_idx_list": test_class_idx_list}, out_path / "test_logits.pt")
+    torch.save({"logits": val_logits, "class_ids": val_class_ids}, out_path / "val_logits.pt")
+    torch.save({"logits": test_logits, "class_ids": test_class_ids}, out_path / "test_logits.pt")
 
     print(f"[+] Archivos guardados en: {out_path}")
     print(f"[+] Resultados finales | Val Acc: {val_acc:.4f} | Test Acc: {test_acc:.4f}")
